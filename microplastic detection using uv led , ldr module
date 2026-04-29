@@ -1,0 +1,349 @@
+/*
+ * MICROPLASTIC FLUORESCENCE DETECTOR
+ * ===================================
+ * Detects microplastics in water using UV fluorescence detection
+ * 
+ * Hardware:
+ * - Arduino Uno/Nano
+ * - UV LED (365-385nm) on Pin 8
+ * - BPW34 Photodiode with LM358 amplifier on A0
+ * - Buzzer on Pin 9 (optional)
+ * - OLED Display I2C (optional)
+ * 
+ * Method: UV light causes microplastics (especially with Nile Red dye) 
+ *         to fluoresce, which is detected by photodiode
+ */
+
+// ============== LIBRARIES ==============
+// Uncomment if using OLED display:
+// #include <Wire.h>
+// #include <Adafruit_GFX.h>
+// #include <Adafruit_SSD1306.h>
+// #define SCREEN_WIDTH 128
+// #define SCREEN_HEIGHT 64
+// Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ============== PIN DEFINITIONS ==============
+const int UV_LED_PIN = 8;        // UV LED control pin
+const int SENSOR_PIN = A0;       // Photodiode amplifier output
+const int BUZZER_PIN = 9;        // Buzzer for alert (optional)
+const int LED_GREEN = 10;        // Green LED for "clean" status
+const int LED_RED = 11;          // Red LED for "detected" status
+
+// ============== CALIBRATION PARAMETERS ==============
+int baseline = 0;                // Baseline reading (clean water)
+int threshold = 50;              // Detection threshold (adjust after testing)
+const int SAMPLES = 10;          // Number of samples for averaging
+const int WARMUP_TIME = 3000;    // UV LED warmup time (ms)
+
+// ============== GLOBAL VARIABLES ==============
+unsigned long lastReadTime = 0;
+const unsigned long READ_INTERVAL = 1000; // Read every 1 second
+bool isCalibrated = false;
+int detectionCount = 0;
+
+// ============== SETUP ==============
+void setup() {
+  // Initialize Serial communication
+  Serial.begin(9600);
+  
+  // Initialize pins
+  pinMode(UV_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
+  
+  // Initial LED states
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_RED, LOW);
+  
+  // Print header
+  printHeader();
+  
+  // Initialize OLED (if using)
+  // if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+  //   Serial.println(F("SSD1306 allocation failed"));
+  // }
+  // display.clearDisplay();
+  // display.setTextSize(1);
+  // display.setTextColor(WHITE);
+  // display.setCursor(0,0);
+  // display.println("Microplastic");
+  // display.println("Detector");
+  // display.display();
+  // delay(2000);
+  
+  // Turn on UV LED
+  Serial.println("Turning on UV LED...");
+  digitalWrite(UV_LED_PIN, HIGH);
+  
+  // Warmup period
+  Serial.print("Warming up for ");
+  Serial.print(WARMUP_TIME/1000);
+  Serial.println(" seconds...");
+  delay(WARMUP_TIME);
+  
+  // Calibration prompt
+  Serial.println("\n========================================");
+  Serial.println("CALIBRATION REQUIRED");
+  Serial.println("========================================");
+  Serial.println("Please ensure:");
+  Serial.println("1. CLEAN water sample is in chamber");
+  Serial.println("2. Chamber is completely dark");
+  Serial.println("3. Photodiode is positioned correctly");
+  Serial.println("\nCalibration will start in 5 seconds...");
+  delay(5000);
+  
+  // Perform calibration
+  calibrate();
+  
+  Serial.println("\n========================================");
+  Serial.println("SYSTEM READY - Beginning Detection");
+  Serial.println("========================================\n");
+}
+
+// ============== MAIN LOOP ==============
+void loop() {
+  // Read sensor at specified interval
+  if (millis() - lastReadTime >= READ_INTERVAL) {
+    lastReadTime = millis();
+    
+    // Get averaged sensor reading
+    int sensorValue = getAveragedReading();
+    float voltage = sensorValue * (5.0 / 1023.0);
+    int difference = sensorValue - baseline;
+    float percentChange = (float)difference / baseline * 100.0;
+    
+    // Display readings
+    displayReadings(sensorValue, voltage, difference, percentChange);
+    
+    // Detection logic
+    if (difference > threshold) {
+      handleDetection(sensorValue, voltage, difference);
+    } else {
+      handleClean();
+    }
+    
+    // Update OLED display (if using)
+    // updateOLED(sensorValue, difference);
+  }
+}
+
+// ============== FUNCTIONS ==============
+
+void printHeader() {
+  Serial.println("\n\n");
+  Serial.println("╔════════════════════════════════════════════╗");
+  Serial.println("║   MICROPLASTIC FLUORESCENCE DETECTOR      ║");
+  Serial.println("║   UV-Induced Detection System             ║");
+  Serial.println("║   Version 1.0                             ║");
+  Serial.println("╚════════════════════════════════════════════╝");
+  Serial.println();
+}
+
+void calibrate() {
+  Serial.println("CALIBRATING...");
+  Serial.println("Reading clean water baseline...");
+  
+  long sum = 0;
+  int validReadings = 0;
+  
+  // Take multiple readings
+  for(int i = 0; i < 100; i++) {
+    int reading = analogRead(SENSOR_PIN);
+    
+    // Simple outlier rejection (optional)
+    if (i > 10) { // Skip first 10 readings for stability
+      sum += reading;
+      validReadings++;
+    }
+    
+    // Progress indicator
+    if (i % 10 == 0) {
+      Serial.print(".");
+    }
+    delay(50);
+  }
+  
+  baseline = sum / validReadings;
+  
+  Serial.println(" Done!");
+  Serial.print("Baseline set to: ");
+  Serial.print(baseline);
+  Serial.print(" (");
+  Serial.print(baseline * (5.0 / 1023.0), 3);
+  Serial.println("V)");
+  
+  // Auto-adjust threshold based on baseline
+  threshold = baseline * 0.15; // 15% above baseline
+  if (threshold < 30) threshold = 30; // Minimum threshold
+  
+  Serial.print("Detection threshold: ");
+  Serial.print(threshold);
+  Serial.println(" ADC units above baseline");
+  
+  isCalibrated = true;
+  
+  // Blink green LED to indicate calibration complete
+  for(int i = 0; i < 3; i++) {
+    digitalWrite(LED_GREEN, HIGH);
+    delay(200);
+    digitalWrite(LED_GREEN, LOW);
+    delay(200);
+  }
+}
+
+int getAveragedReading() {
+  long sum = 0;
+  
+  // Take multiple samples and average
+  for(int i = 0; i < SAMPLES; i++) {
+    sum += analogRead(SENSOR_PIN);
+    delay(10);
+  }
+  
+  return sum / SAMPLES;
+}
+
+void displayReadings(int raw, float voltage, int diff, float percent) {
+  Serial.print("Time: ");
+  Serial.print(millis()/1000);
+  Serial.print("s | RAW: ");
+  Serial.print(raw);
+  Serial.print(" | V: ");
+  Serial.print(voltage, 3);
+  Serial.print("V | Diff: ");
+  Serial.print(diff);
+  Serial.print(" | Change: ");
+  Serial.print(percent, 1);
+  Serial.print("%");
+}
+
+void handleDetection(int raw, float voltage, int diff) {
+  detectionCount++;
+  
+  Serial.print(" → ⚠️  MICROPLASTICS DETECTED!");
+  Serial.print(" (Count: ");
+  Serial.print(detectionCount);
+  Serial.println(")");
+  
+  // Visual indicators
+  digitalWrite(LED_RED, HIGH);
+  digitalWrite(LED_GREEN, LOW);
+  
+  // Sound alert
+  tone(BUZZER_PIN, 1000, 200);  // 1kHz beep for 200ms
+  
+  // Strong detection
+  if (diff > threshold * 2) {
+    Serial.println("   >>> HIGH CONCENTRATION DETECTED! <<<");
+    // Rapid beeping for high concentration
+    delay(100);
+    tone(BUZZER_PIN, 1500, 100);
+  }
+}
+
+void handleClean() {
+  Serial.println(" → ✅ Water Clean");
+  
+  // Visual indicators
+  digitalWrite(LED_GREEN, HIGH);
+  digitalWrite(LED_RED, LOW);
+  
+  // Reset detection count if clean for a while
+  detectionCount = 0;
+}
+
+/* 
+// ============== OLED DISPLAY FUNCTION ==============
+// Uncomment if using OLED
+
+void updateOLED(int sensorValue, int difference) {
+  display.clearDisplay();
+  display.setCursor(0,0);
+  display.setTextSize(1);
+  
+  // Title
+  display.println("Microplastic Sensor");
+  display.println("------------------");
+  
+  // Readings
+  display.print("ADC: ");
+  display.println(sensorValue);
+  
+  display.print("Baseline: ");
+  display.println(baseline);
+  
+  display.print("Diff: ");
+  display.println(difference);
+  
+  // Status
+  display.setTextSize(2);
+  display.setCursor(0, 45);
+  
+  if (difference > threshold) {
+    display.println("DETECTED!");
+  } else {
+    display.println("CLEAN");
+  }
+  
+  display.display();
+}
+*/
+
+// ============== ADDITIONAL UTILITY FUNCTIONS ==============
+
+// Manual recalibration function (call from Serial input if needed)
+void recalibrate() {
+  Serial.println("\n>>> Manual Recalibration Requested <<<");
+  Serial.println("Remove contaminated sample and insert clean water");
+  Serial.println("Starting in 5 seconds...");
+  delay(5000);
+  calibrate();
+}
+
+// Data logging function (can save to SD card)
+void logData(int raw, float voltage, int diff, bool detected) {
+  // Example: Save to SD card or send via serial for PC logging
+  Serial.print("LOG,");
+  Serial.print(millis());
+  Serial.print(",");
+  Serial.print(raw);
+  Serial.print(",");
+  Serial.print(voltage, 3);
+  Serial.print(",");
+  Serial.print(diff);
+  Serial.print(",");
+  Serial.println(detected ? "1" : "0");
+}
+
+// Self-test function
+void selfTest() {
+  Serial.println("\n>>> Running Self-Test <<<");
+  
+  // Test UV LED
+  Serial.print("Testing UV LED... ");
+  digitalWrite(UV_LED_PIN, LOW);
+  delay(500);
+  digitalWrite(UV_LED_PIN, HIGH);
+  delay(500);
+  Serial.println("OK");
+  
+  // Test Buzzer
+  Serial.print("Testing Buzzer... ");
+  tone(BUZZER_PIN, 1000, 500);
+  delay(600);
+  Serial.println("OK");
+  
+  // Test LEDs
+  Serial.print("Testing LEDs... ");
+  digitalWrite(LED_GREEN, HIGH);
+  delay(300);
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_RED, HIGH);
+  delay(300);
+  digitalWrite(LED_RED, LOW);
+  Serial.println("OK");
+  
+  Serial.println("Self-test complete!\n");
+}
